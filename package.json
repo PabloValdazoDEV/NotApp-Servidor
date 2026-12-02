@@ -9,7 +9,8 @@
         "seed": "node prisma/seed.js",
         "deploy": "npm install && prisma generate",
         "db": "prisma db push",
-        "db:menus": "prisma db execute --schema prisma/schema.prisma --file prisma/updates/20261126_menus_recetas.sql"
+        "db:menus": "prisma db execute --schema prisma/schema.prisma --file prisma/updates/20261126_menus_recetas.sql",
+        "db:recetas": "prisma db execute --schema prisma/schema.prisma --file prisma/updates/20261202_recetas.sql"
     },
     "keywords": [],
     "author": "",

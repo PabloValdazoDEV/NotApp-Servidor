@@ -269,3 +269,49 @@ describe("parseMenuText", () => {
     assert.throws(() => parseMenuText("Comida: lentejas", mealTypes), /ningún día/);
   });
 });
+
+describe("utensilios", () => {
+  it("lee UTENSILIOS en una línea o uno por línea", () => {
+    const [inline] = parseRecipeText("RECETA: A\nUTENSILIOS: Olla, Sartén\nINGREDIENTES:\n- Pan | 1 | ud");
+    assert.deepEqual(inline.utensils, ["Olla", "Sartén"]);
+    const [list] = parseRecipeText("RECETA: B\nUTENSILIOS:\n- Batidora\n- Bandeja de horno\nINGREDIENTES:\n- Pan | 1 | ud");
+    assert.deepEqual(list.utensils, ["Batidora", "Bandeja de horno"]);
+    assert.deepEqual(list.errors, []);
+  });
+
+  it("limpia y quita duplicados al guardar", () => {
+    const recipe = sanitizeRecipeInput({ name: "X", utensils: [" Olla ", "Olla", "", "Sartén"] });
+    assert.deepEqual(recipe.utensils, ["Olla", "Sartén"]);
+  });
+});
+
+describe("versiones de recetas", () => {
+  const { diffRecipes, keepIngredientLinks } = require("../utils/menuPlanner");
+  const base = {
+    name: "Pollo", servings: 4, steps: ["Dorar"], utensils: ["Sartén"],
+    ingredients: [{ name: "Pollo", quantity: 600, unit: "G" }, { name: "Patatas", quantity: 500, unit: "G" }],
+  };
+
+  it("resume lo que cambia", () => {
+    const diff = diffRecipes(base, {
+      ...base, servings: 6, steps: ["Dorar", "Cocer"], utensils: ["Sartén", "Olla"],
+      ingredients: [{ name: "pollo", quantity: 800, unit: "G" }, { name: "Ñoquis", quantity: 500, unit: "G" }],
+    });
+    assert.deepEqual(diff.lines, ["Raciones: 4 → 6", "pollo: 600 g → 800 g", "+ Ñoquis (500 g)", "− Patatas", "Pasos: 1 → 2", "Utensilios: + Olla"]);
+    assert.ok(diff.summary.endsWith("y 3 cambios más"));
+  });
+
+  it("sin cambios", () => {
+    assert.equal(diffRecipes(base, { ...base }).changed, false);
+    assert.equal(diffRecipes(base, { ...base }).summary, "Sin cambios");
+  });
+
+  it("conserva el producto de cada ingrediente por nombre y busca los nuevos", () => {
+    const linked = keepIngredientLinks(
+      [{ name: "Pollos" }, { name: "Cebolla" }, { name: "Ñoquis" }],
+      [{ name: "Pollo", item_id: "p1" }],
+      [{ id: "c1", name: "Cebollas" }],
+    );
+    assert.deepEqual(linked.map((ingredient) => ingredient.item_id), ["p1", "c1", null]);
+  });
+});

@@ -56,6 +56,8 @@ const itemListStatsSelect = {
   purchased_quantity: true,
   check_take: true,
   status: true,
+  // El nombre hace falta para "Continuar con otra compra" desde la tarjeta de la lista.
+  item: { select: { id: true, name: true } },
 };
 
 const listStatsSelect = {

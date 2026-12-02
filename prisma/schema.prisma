@@ -378,6 +378,12 @@ model Recipe {
   prep_minutes       Int?
   difficulty         String?
   tags               String[]
+  utensils           String[]
+  variant_of_id      String?
+  variant_label      String?
+  variantOf          Recipe?            @relation("RecipeVariants", fields: [variant_of_id], references: [id], onDelete: SetNull)
+  variants           Recipe[]           @relation("RecipeVariants")
+  versions           RecipeVersion[]
   steps              String[]
   notes              String?
   source             String?
@@ -390,6 +396,7 @@ model Recipe {
   updatedAt          DateTime           @updatedAt
 
   @@index([home_id, name])
+  @@index([variant_of_id])
 }
 
 // Cantidad + unidad de cocina. item_id recuerda el producto elegido la
@@ -457,4 +464,19 @@ model PlannedDishDiner {
   @@unique([dish_id, user_id])
   @@unique([dish_id, diner_id])
   @@index([diner_id])
+}
+
+// Historial de una receta: una fila por cada cambio guardado (data = la receta
+// completa tal como quedó). Se guardan las últimas 30.
+model RecipeVersion {
+  id                 String   @id @default(uuid())
+  recipe_id          String
+  number             Int
+  data               Json
+  summary            String?
+  created_by_user_id String?
+  recipe             Recipe   @relation(fields: [recipe_id], references: [id], onDelete: Cascade)
+  createdAt          DateTime @default(now())
+
+  @@unique([recipe_id, number])
 }

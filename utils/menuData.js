@@ -188,6 +188,7 @@ const recipeSnapshot = (recipe) => ({
   servings: recipe.servings,
   prep_minutes: recipe.prep_minutes,
   steps: recipe.steps || [],
+  utensils: recipe.utensils || [],
   ingredients: (recipe.ingredients || []).map((ingredient) => ({
     id: ingredient.id,
     name: ingredient.name,
