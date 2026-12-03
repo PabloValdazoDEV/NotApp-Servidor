@@ -323,7 +323,7 @@ const sanitizeRecipeInput = (body = {}) => {
   const name = cleanText(body.name, MAX_NAME);
   if (!name) throw new MenuInputError("La receta necesita un nombre");
 
-  const servings = clampInt(body.servings, 1, 100, 4);
+  const servings = clampInt(body.servings, 1, 200, 4);
   const prepMinutes = body.prep_minutes === null || body.prep_minutes === "" || body.prep_minutes === undefined
     ? null
     : clampInt(body.prep_minutes, 0, 6000, null);
@@ -363,6 +363,10 @@ const sanitizeRecipeInput = (body = {}) => {
     .map((tag) => cleanText(tag, 30))
     .filter(Boolean))]
     .slice(0, 12);
+  const utensils = [...new Set((Array.isArray(body.utensils) ? body.utensils : [])
+    .map((item) => cleanText(item, 60))
+    .filter(Boolean))]
+    .slice(0, 20);
 
   return {
     name,
@@ -370,6 +374,7 @@ const sanitizeRecipeInput = (body = {}) => {
     prep_minutes: prepMinutes,
     difficulty: cleanText(body.difficulty, 30),
     tags,
+    utensils,
     steps,
     notes: cleanText(body.notes, MAX_TEXT),
     source: cleanText(body.source, 300),
@@ -457,6 +462,7 @@ const HEADER_KEYS = {
   TIEMPO: "prep_minutes",
   DIFICULTAD: "difficulty",
   ETIQUETAS: "tags",
+  UTENSILIOS: "utensils", UTENSILIO: "utensils",
   NOTAS: "notes",
   INGREDIENTES: "ingredients",
   PASOS: "steps", PREPARACION: "steps", ELABORACION: "steps",
@@ -471,7 +477,7 @@ const parseRecipeText = (text) => {
   let section = null;
 
   const start = (name) => {
-    current = { name, servings: 4, prep_minutes: null, difficulty: null, tags: [], notes: null, ingredients: [], steps: [], errors: [] };
+    current = { name, servings: 4, prep_minutes: null, difficulty: null, tags: [], utensils: [], notes: null, ingredients: [], steps: [], errors: [], present: new Set() };
     recipes.push(current);
     section = null;
   };
@@ -479,6 +485,13 @@ const parseRecipeText = (text) => {
   for (const rawLine of lines) {
     const line = rawLine.trim().replace(/^#+\s*/, "").replace(/\*\*/g, "");
     if (!line) continue;
+
+    // Una línea con sangría dentro de PASOS continúa el paso anterior, aunque
+    // parezca una cabecera («  Raciones: deja reposar…»).
+    if (current && section === "steps" && /^(\s{2,}|\t)/.test(rawLine) && current.steps.length && !/^\d+[.)-]\s/.test(line)) {
+      current.steps[current.steps.length - 1] += `\n${line}`;
+      continue;
+    }
 
     const header = line.match(/^([A-Za-zÁÉÍÓÚáéíóúÑñ ]+):\s*(.*)$/);
     const headerKey = header ? HEADER_KEYS[stripAccents(header[1]).trim().toUpperCase()] : null;
@@ -491,6 +504,7 @@ const parseRecipeText = (text) => {
 
     if (headerKey) {
       const value = header[2].trim();
+      current.present.add(headerKey);
       if (headerKey === "ingredients" || headerKey === "steps") {
         section = headerKey;
         if (value) {
@@ -502,7 +516,7 @@ const parseRecipeText = (text) => {
         }
       } else if (headerKey === "servings") {
         const servings = parseInt(value, 10);
-        if (Number.isFinite(servings) && servings > 0) current.servings = Math.min(servings, 100);
+        if (Number.isFinite(servings) && servings > 0) current.servings = Math.min(servings, 200);
         else current.errors.push("RACIONES debe ser un número");
         section = null;
       } else if (headerKey === "prep_minutes") {
@@ -512,6 +526,10 @@ const parseRecipeText = (text) => {
       } else if (headerKey === "tags") {
         current.tags = value.split(/[,;]/).map((tag) => tag.trim()).filter(Boolean);
         section = null;
+      } else if (headerKey === "utensils") {
+        // En la misma línea separados por comas, o uno por línea debajo.
+        current.utensils = value.split(/[,;]/).map((item) => item.trim()).filter(Boolean);
+        section = value ? null : "utensils";
       } else {
         current[headerKey] = value || null;
         section = headerKey === "notes" ? "notes" : null;
@@ -528,6 +546,8 @@ const parseRecipeText = (text) => {
         current.errors.push(`Cantidad no válida en «${ingredient.name}»`);
       }
       current.ingredients.push(ingredient);
+    } else if (section === "utensils") {
+      current.utensils.push(...line.replace(/^[-*•]\s*/, "").split(/[,;]/).map((item) => item.trim()).filter(Boolean));
     } else if (section === "steps") {
       current.steps.push(line.replace(/^\d+[.)-]\s*/, "").replace(/^[-*•]\s*/, ""));
     } else if (section === "notes") {
@@ -542,6 +562,8 @@ const parseRecipeText = (text) => {
   return recipes.slice(0, 20).map((recipe) => {
     if (!recipe.name) recipe.errors.push("Falta el nombre de la receta");
     if (!recipe.ingredients.length) recipe.errors.push("No tiene ingredientes");
+    // Qué apartados traía el texto (para no borrar los que no venían al reemplazar).
+    recipe.present = [...recipe.present];
     recipe.ingredients = recipe.ingredients.map((ingredient) => ({
       name: ingredient.name,
       quantity: Number.isNaN(ingredient.quantity) ? null : ingredient.quantity,
@@ -673,6 +695,161 @@ const parseMenuText = (text, mealTypes = []) => {
   };
 };
 
+// ---------------------------------------------------------------------------
+// Versiones de recetas: qué ha cambiado entre dos versiones (para el historial
+// y para la vista previa de «Reemplazar con texto»).
+// ---------------------------------------------------------------------------
+const recipeVersionData = (recipe) => ({
+  name: recipe.name,
+  servings: recipe.servings,
+  prep_minutes: recipe.prep_minutes ?? null,
+  difficulty: recipe.difficulty ?? null,
+  tags: recipe.tags || [],
+  utensils: recipe.utensils || [],
+  steps: recipe.steps || [],
+  notes: recipe.notes ?? null,
+  source: recipe.source ?? null,
+  ingredients: (recipe.ingredients || []).map((ingredient) => ({
+    name: ingredient.name,
+    quantity: ingredient.quantity ?? null,
+    unit: ingredient.unit,
+    pantry: Boolean(ingredient.pantry),
+    item_id: ingredient.item_id || null,
+  })),
+});
+
+const listChange = (label, before = [], after = []) => {
+  const beforeKeys = new Map(before.map((item) => [nameKey(item), item]));
+  const afterKeys = new Map(after.map((item) => [nameKey(item), item]));
+  const added = after.filter((item) => !beforeKeys.has(nameKey(item)));
+  const removed = before.filter((item) => !afterKeys.has(nameKey(item)));
+  if (!added.length && !removed.length) return null;
+  return `${label}: ${[...added.map((item) => `+ ${item}`), ...removed.map((item) => `− ${item}`)].join(", ")}`;
+};
+
+const rawAmount = (ingredient) =>
+  ingredient.quantity === null || ingredient.quantity === undefined || ingredient.unit === "AL_GUSTO"
+    ? "al gusto"
+    : `${String(ingredient.quantity).replace(".", ",")} ${(UNITS[ingredient.unit] || UNITS.UD).label}`;
+
+const sameList = (a = [], b = []) => a.length === b.length && a.every((item, index) => item === b[index]);
+
+// Compara dos versiones de una receta. `changed` se basa en una comparación
+// exacta (cualquier cambio cuenta: despensa, orden, mayúsculas…); `lines` es el
+// resumen legible para el historial y la vista previa.
+const diffRecipes = (beforeRaw, afterRaw) => {
+  const before = recipeVersionData(beforeRaw);
+  const after = recipeVersionData(afterRaw);
+  const lines = [];
+  if (before.name !== after.name) lines.push(`Nombre: «${before.name}» → «${after.name}»`);
+  if (before.servings !== after.servings) lines.push(`Raciones: ${before.servings} → ${after.servings}`);
+
+  // Ingredientes: se emparejan por nombre (sin tildes, mayúsculas ni plurales);
+  // con nombres repetidos, por orden de aparición.
+  const amount = (ingredient) => describeIngredientAmount(ingredient.quantity, ingredient.unit);
+  const group = (list) => {
+    const map = new Map();
+    for (const ingredient of list) map.set(nameKey(ingredient.name), [...(map.get(nameKey(ingredient.name)) || []), ingredient]);
+    return map;
+  };
+  const beforeIng = group(before.ingredients);
+  const afterIng = group(after.ingredients);
+  let ingredientLines = 0;
+  const push = (line) => { lines.push(line); ingredientLines += 1; };
+  for (const [key, list] of afterIng) {
+    const oldList = beforeIng.get(key) || [];
+    list.forEach((ingredient, index) => {
+      const old = oldList[index];
+      if (!old) { push(`+ ${ingredient.name} (${amount(ingredient)})`); return; }
+      if (old.name !== ingredient.name) push(`Ingrediente: «${old.name}» → «${ingredient.name}»`);
+      if (amount(old) !== amount(ingredient)) push(`${ingredient.name}: ${amount(old)} → ${amount(ingredient)}`);
+      else if (old.quantity !== ingredient.quantity || old.unit !== ingredient.unit) push(`${ingredient.name}: ${rawAmount(old)} → ${rawAmount(ingredient)}`);
+      if (old.pantry !== ingredient.pantry) push(`${ingredient.name}: ${ingredient.pantry ? "ahora es de despensa" : "ya no es de despensa"}`);
+    });
+  }
+  for (const [key, list] of beforeIng) {
+    const newList = afterIng.get(key) || [];
+    list.slice(newList.length).forEach((ingredient) => push(`− ${ingredient.name}`));
+  }
+  const ingredientKeys = (data) => data.ingredients.map((ingredient) => nameKey(ingredient.name));
+  if (!ingredientLines && !sameList(ingredientKeys(before), ingredientKeys(after))) lines.push("Ingredientes reordenados");
+  const links = (data) => data.ingredients.map((ingredient) => ingredient.item_id || "");
+  if (sameList(ingredientKeys(before), ingredientKeys(after)) && !sameList(links(before), links(after))) {
+    lines.push("Productos de la compra actualizados");
+  }
+
+  const stepsChanged = !sameList(before.steps, after.steps);
+  if (stepsChanged) {
+    lines.push(before.steps.length !== after.steps.length ? `Pasos: ${before.steps.length} → ${after.steps.length}` : "Pasos modificados");
+  }
+  if (before.prep_minutes !== after.prep_minutes) {
+    lines.push(`Tiempo: ${before.prep_minutes ?? "—"} → ${after.prep_minutes ?? "—"} min`);
+  }
+  if (before.difficulty !== after.difficulty) lines.push(`Dificultad: ${before.difficulty || "—"} → ${after.difficulty || "—"}`);
+  const utensils = listChange("Utensilios", before.utensils, after.utensils);
+  if (utensils) lines.push(utensils);
+  else if (!sameList(before.utensils, after.utensils)) lines.push("Utensilios cambiados");
+  const tags = listChange("Etiquetas", before.tags, after.tags);
+  if (tags) lines.push(tags);
+  else if (!sameList(before.tags, after.tags)) lines.push("Etiquetas cambiadas");
+  if ((before.notes || "") !== (after.notes || "")) lines.push("Notas modificadas");
+  if ((before.source || "") !== (after.source || "")) lines.push("Web de la receta modificada");
+
+  // Red de seguridad: si algo cambia y no se ha descrito, también cuenta.
+  const changed = lines.length > 0 || JSON.stringify(before) !== JSON.stringify(after);
+  if (changed && !lines.length) lines.push("Cambios menores");
+
+  const summary = lines.length
+    ? lines.slice(0, 3).join(" · ") + (lines.length > 3 ? ` y ${lines.length - 3} ${lines.length - 3 === 1 ? "cambio más" : "cambios más"}` : "")
+    : "Sin cambios";
+  return { lines, summary, changed };
+};
+
+// Al reemplazar una receta, cada ingrediente que ya existía (mismo nombre)
+// conserva su producto del catálogo y si es «de despensa», porque el texto
+// pegado no trae esa información. Los nuevos se buscan en el catálogo.
+const keepIngredientLinks = (ingredients, currentIngredients = [], items = []) => {
+  const previous = new Map();
+  for (const ingredient of currentIngredients) {
+    const key = nameKey(ingredient.name);
+    if (!previous.has(key)) previous.set(key, ingredient);
+  }
+  return ingredients.map((ingredient) => {
+    const old = previous.get(nameKey(ingredient.name));
+    const next = old && old.pantry !== undefined ? { ...ingredient, pantry: Boolean(old.pantry) } : ingredient;
+    if (next.item_id) return next;
+    if (old?.item_id) return { ...next, item_id: old.item_id };
+    const match = matchProduct(ingredient.name, items);
+    return { ...next, item_id: match.status === "found" ? match.item.id : null };
+  });
+};
+
+// Al reemplazar una receta con texto, los apartados que el texto no trae
+// (TIEMPO, DIFICULTAD, ETIQUETAS…) se mantienen de la receta actual.
+const OPTIONAL_SECTIONS = {
+  servings: "raciones",
+  prep_minutes: "tiempo",
+  difficulty: "dificultad",
+  tags: "etiquetas",
+  utensils: "utensilios",
+  notes: "notas",
+  steps: "pasos",
+};
+const keepMissingSections = (input, current, present) => {
+  if (!Array.isArray(present)) return { input, kept: [] };
+  const found = new Set(present);
+  const kept = [];
+  const next = { ...input };
+  for (const [field, label] of Object.entries(OPTIONAL_SECTIONS)) {
+    if (found.has(field) || current[field] === undefined) continue;
+    const value = current[field];
+    const empty = value === null || value === "" || (Array.isArray(value) && !value.length);
+    next[field] = Array.isArray(value) ? [...value] : value;
+    if (!empty) kept.push(label);
+  }
+  return { input: next, kept };
+};
+
 module.exports = {
   DISH_KINDS,
   UNITS,
@@ -681,11 +858,14 @@ module.exports = {
   clampInt,
   cleanText,
   describeIngredientAmount,
+  diffRecipes,
   dishServings,
   formatAmount,
   isLikelyPantry,
   isValidIsoDate,
   isValidTime,
+  keepMissingSections,
+  keepIngredientLinks,
   matchProduct,
   nameKey,
   normalizeName,
@@ -693,6 +873,7 @@ module.exports = {
   parseIngredientLine,
   parseMenuText,
   parseRecipeText,
+  recipeVersionData,
   roundToPack,
   sanitizeRecipeInput,
   unitFamily,
