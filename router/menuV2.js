@@ -132,16 +132,18 @@ router.use(authMiddleware);
 // ---------------------------------------------------------------------------
 router.get("/home/:home_id/setup", handle(async (req, res) => {
   const home = await requireHome(req, req.params.home_id);
-  const [mealTypes, people, limits, recipesCount] = await Promise.all([
+  const [mealTypes, people, limits, recipesCount, homeExtra] = await Promise.all([
     D.getMealTypes(home.id),
     D.getHomePeople(home.id),
     getHomeLimits(home.id),
     prisma.recipe.count({ where: { home_id: home.id } }),
+    prisma.home.findUnique({ where: { id: home.id }, select: { menu_preferences: true } }),
   ]);
   res.json({
     success: true,
     home,
     today: D.todayIso(),
+    preferences: homeExtra?.menu_preferences || "",
     meal_types: mealTypes,
     people,
     limits: {
@@ -151,6 +153,35 @@ router.get("/home/:home_id/setup", handle(async (req, res) => {
       recipes_count: recipesCount,
       diners_count: people.diners.length,
     },
+  });
+}));
+
+// Preferencias del hogar para que una IA proponga el menú.
+router.put("/home/:home_id/preferences", handle(async (req, res) => {
+  const home = await requireHome(req, req.params.home_id);
+  const preferences = P.cleanText(req.body?.preferences, 1000);
+  await prisma.home.update({ where: { id: home.id }, data: { menu_preferences: preferences } });
+  res.json({ success: true, preferences: preferences || "" });
+}));
+
+// Lo que se ha comido los últimos días (para que la IA no lo repita).
+router.get("/home/:home_id/recent-dishes", handle(async (req, res) => {
+  const home = await requireHome(req, req.params.home_id);
+  const days = P.clampInt(req.query.days, 1, 31, 14);
+  const today = D.todayIso();
+  const dishes = await prisma.plannedDish.findMany({
+    where: {
+      home_id: home.id,
+      kind: { in: ["RECIPE", "FREE"] },
+      date: { gte: D.isoToDbDate(D.addDays(today, -days)), lt: D.isoToDbDate(today) },
+    },
+    orderBy: [{ date: "asc" }, { position: "asc" }],
+    select: { date: true, title: true, mealType: { select: { name: true } } },
+  });
+  res.json({
+    success: true,
+    days,
+    dishes: dishes.map((dish) => ({ date: D.dbDateToIso(dish.date), meal: dish.mealType?.name || "", title: dish.title })),
   });
 }));
 
@@ -369,6 +400,30 @@ router.patch("/dishes/:dish_id", handle(async (req, res) => {
     });
   });
   res.json({ success: true, dish: D.serializeDish(dish) });
+}));
+
+// La receta tal como era cuando se cocinó este plato (copia guardada al cambiarla o borrarla).
+router.get("/dishes/:dish_id/recipe-snapshot", handle(async (req, res) => {
+  const dish = await requireOwned(req, "plannedDish", req.params.dish_id, {
+    date: true, title: true, recipe_id: true, recipe_snapshot: true,
+  });
+  if (!dish.recipe_snapshot) fail("Este plato usa la versión actual de la receta", 404);
+  let versionId = null;
+  const version = dish.recipe_snapshot.version;
+  if (dish.recipe_id && version) {
+    const row = await prisma.recipeVersion.findFirst({
+      where: { recipe_id: dish.recipe_id, number: version },
+      select: { id: true },
+    });
+    versionId = row?.id || null;
+  }
+  res.json({
+    success: true,
+    dish: { id: dish.id, date: D.dbDateToIso(dish.date), title: dish.title, recipe_id: dish.recipe_id },
+    snapshot: dish.recipe_snapshot,
+    version: version ?? null,
+    version_id: versionId,
+  });
 }));
 
 router.delete("/dishes/:dish_id", handle(async (req, res) => {
@@ -728,6 +783,9 @@ const recordVersion = async (tx, { recipeId, before, after, userId, summary }) =
 // adelante usan la nueva y el cambio queda en el historial.
 const applyRecipeUpdateTx = async (tx, recipeId, input, { userId, summary, keepFavorite = false, keepSource = false, extraData = {} } = {}) => {
   const today = D.isoToDbDate(D.todayIso());
+  // Bloquea la receta hasta terminar: dos guardados a la vez se aplican uno detrás
+  // de otro (si no, el segundo podía dejar los ingredientes duplicados).
+  await tx.$executeRaw`SELECT 1 FROM "Recipe" WHERE "id" = ${recipeId} FOR UPDATE`;
   const current = await tx.recipe.findUnique({ where: { id: recipeId }, select: recipeFullSelect });
   const next = {
     ...input,
@@ -747,10 +805,20 @@ const applyRecipeUpdateTx = async (tx, recipeId, input, { userId, summary, keepF
     return { recipe: current, diff, version: null };
   }
 
-  await tx.plannedDish.updateMany({
-    where: { recipe_id: recipeId, date: { lt: today }, recipe_snapshot: { equals: Prisma.DbNull } },
-    data: { recipe_snapshot: D.recipeSnapshot(current) },
-  });
+  // Los platos pasados guardan cómo era la receta (solo si cambia su contenido),
+  // con el número de versión que tenía: la última del historial, o la 1 si aún
+  // no había historial (recordVersion la crea a continuación con este estado).
+  if (diff.changed) {
+    const lastVersion = await tx.recipeVersion.findFirst({
+      where: { recipe_id: recipeId },
+      orderBy: { number: "desc" },
+      select: { number: true },
+    });
+    await tx.plannedDish.updateMany({
+      where: { recipe_id: recipeId, date: { lt: today }, recipe_snapshot: { equals: Prisma.DbNull } },
+      data: { recipe_snapshot: D.recipeSnapshot(current, lastVersion?.number || 1) },
+    });
+  }
   await tx.recipeIngredient.deleteMany({ where: { recipe_id: recipeId } });
   await tx.plannedDish.updateMany({ where: { recipe_id: recipeId, date: { gte: today } }, data: { title: next.name } });
   const recipe = await tx.recipe.update({
@@ -783,11 +851,11 @@ const parseReplacement = async (homeId, current, text) => {
   const parsed = P.parseRecipeText(text);
   const [first] = parsed;
   if (first.errors.length) return { errors: first.errors, extra: parsed.length - 1 };
-  const input = P.sanitizeRecipeInput(first);
+  const { input, kept } = P.keepMissingSections(P.sanitizeRecipeInput(first), current, first.present);
   const items = await homeItems(homeId);
   input.ingredients = P.keepIngredientLinks(input.ingredients, current.ingredients, items);
   await validateItemIds(homeId, input.ingredients);
-  return { input, errors: [], extra: parsed.length - 1 };
+  return { input, errors: [], extra: parsed.length - 1, kept };
 };
 
 router.get("/home/:home_id/recipes", handle(async (req, res) => {
@@ -965,7 +1033,7 @@ router.post("/recipe-versions/:id/restore", handle(async (req, res) => {
 router.post("/recipes/:id/replace/preview", handle(async (req, res) => {
   await requireOwned(req, "recipe", req.params.id);
   const current = await prisma.recipe.findUnique({ where: { id: req.params.id }, select: recipeFullSelect });
-  const { input, errors, extra } = await parseReplacement(current.home_id, current, req.body?.text);
+  const { input, errors, extra, kept } = await parseReplacement(current.home_id, current, req.body?.text);
   if (errors.length) return res.json({ success: true, errors, extra_recipes: extra });
   const keepSource = { ...input, favorite: current.favorite, source: input.source || current.source };
   const diff = P.diffRecipes(current, keepSource);
@@ -975,6 +1043,7 @@ router.post("/recipes/:id/replace/preview", handle(async (req, res) => {
     extra_recipes: extra,
     current_name: current.name,
     new_name: input.name,
+    kept_sections: kept,
     diff,
     recipe: {
       ...input,
@@ -1004,28 +1073,31 @@ router.post("/recipes/:id/variants", handle(async (req, res) => {
   const label = P.cleanText(req.body?.label, 40) || fail("Escribe qué cambia en esta variante (por ejemplo, «Con ñoquis»)");
   await ensureRecipeLimit(row.home_id);
   const rootId = row.variant_of_id || row.id;
-  const [source, root, siblings] = await Promise.all([
-    prisma.recipe.findUnique({ where: { id: row.id }, select: recipeFullSelect }),
-    prisma.recipe.findUnique({ where: { id: rootId }, select: { name: true } }),
-    prisma.recipe.findMany({ where: { variant_of_id: rootId }, select: { variant_label: true } }),
-  ]);
-  if (siblings.some((sibling) => P.nameKey(sibling.variant_label || "") === P.nameKey(label)) || P.nameKey(label) === "original") {
-    fail("Ya hay una variante con ese nombre");
-  }
-  const recipe = await prisma.recipe.create({
-    data: {
-      ...recipeData(P.recipeVersionData(source)),
-      favorite: false,
-      name: `${root.name} (${label})`.slice(0, 120),
-      home_id: row.home_id,
-      variant_of_id: rootId,
-      variant_label: label,
-      created_by_user_id: req.user?.id || null,
-      ingredients: {
-        create: source.ingredients.map(({ name, quantity, unit, pantry, item_id }, position) => ({ position, name, quantity, unit, pantry, item_id })),
+  // Bloquea la receta original: dos peticiones seguidas (doble Enter) no crean
+  // dos variantes con el mismo nombre.
+  const recipe = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT 1 FROM "Recipe" WHERE "id" = ${rootId} FOR UPDATE`;
+    const source = await tx.recipe.findUnique({ where: { id: row.id }, select: recipeFullSelect });
+    const root = await tx.recipe.findUnique({ where: { id: rootId }, select: { name: true } });
+    const siblings = await tx.recipe.findMany({ where: { variant_of_id: rootId }, select: { variant_label: true } });
+    if (siblings.some((sibling) => P.nameKey(sibling.variant_label || "") === P.nameKey(label)) || P.nameKey(label) === "original") {
+      fail("Ya hay una variante con ese nombre");
+    }
+    return tx.recipe.create({
+      data: {
+        ...recipeData(P.recipeVersionData(source)),
+        favorite: false,
+        name: `${root.name} (${label})`.slice(0, 120),
+        home_id: row.home_id,
+        variant_of_id: rootId,
+        variant_label: label,
+        created_by_user_id: req.user?.id || null,
+        ingredients: {
+          create: source.ingredients.map(({ name, quantity, unit, pantry, item_id }, position) => ({ position, name, quantity, unit, pantry, item_id })),
+        },
       },
-    },
-    select: recipeFullSelect,
+      select: recipeFullSelect,
+    });
   });
   res.status(201).json({ success: true, recipe });
 }));
@@ -1045,9 +1117,14 @@ router.delete("/recipes/:id", handle(async (req, res) => {
   const row = await requireOwned(req, "recipe", req.params.id);
   await prisma.$transaction(async (tx) => {
     const current = await tx.recipe.findUnique({ where: { id: row.id }, select: recipeFullSelect });
+    const lastVersion = await tx.recipeVersion.findFirst({
+      where: { recipe_id: row.id },
+      orderBy: { number: "desc" },
+      select: { number: true },
+    });
     await tx.plannedDish.updateMany({
       where: { recipe_id: row.id, recipe_snapshot: { equals: Prisma.DbNull } },
-      data: { recipe_snapshot: D.recipeSnapshot(current) },
+      data: { recipe_snapshot: D.recipeSnapshot(current, lastVersion?.number ?? null) },
     });
     // Si era la original de un grupo, la variante más antigua pasa a ser la original.
     if (!current.variant_of_id) {
@@ -1075,16 +1152,37 @@ router.post("/home/:home_id/recipes/import/preview", expensiveUserRateLimiter, h
     homeItems(home.id),
     prisma.recipe.findMany({ where: { home_id: home.id }, select: recipeFullSelect }),
   ]);
-  const existingByName = new Map(existingRecipes.map((recipe) => [P.nameKey(recipe.name), recipe]));
+  // Puede haber varias recetas con el mismo nombre: se devuelven todas para
+  // elegir cuál reemplazar (por defecto, la cambiada más recientemente).
+  const existingByName = new Map();
+  for (const recipe of existingRecipes) {
+    const key = P.nameKey(recipe.name);
+    existingByName.set(key, [...(existingByName.get(key) || []), recipe]);
+  }
+  const describeMatch = (match, recipe) => {
+    const diff = P.diffRecipes(match, { ...recipe, source: recipe.source || match.source });
+    return {
+      id: match.id,
+      name: match.name,
+      variant_label: match.variant_label,
+      updated_at: match.updatedAt,
+      servings: match.servings,
+      ingredient_count: match.ingredients?.length ?? 0,
+      summary: diff.summary,
+      lines: diff.lines,
+      changed: diff.changed,
+    };
+  };
   res.json({
     success: true,
     recipes: recipes.map((recipe) => ({
       ...recipe,
       existing: (() => {
-        const match = existingByName.get(P.nameKey(recipe.name || ""));
-        if (!match) return null;
-        const diff = P.diffRecipes(match, { ...recipe, source: recipe.source || match.source });
-        return { id: match.id, name: match.name, summary: diff.summary, lines: diff.lines, changed: diff.changed };
+        const matches = [...(existingByName.get(P.nameKey(recipe.name || "")) || [])]
+          .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+        if (!matches.length) return null;
+        const candidates = matches.map((match) => describeMatch(match, recipe));
+        return { ...candidates[0], candidates };
       })(),
       ingredients: recipe.ingredients.map((ingredient) => {
         const match = P.matchProduct(ingredient.name, items);
@@ -1105,6 +1203,7 @@ router.post("/home/:home_id/recipes/import", expensiveUserRateLimiter, handle(as
   if (!raw.length || raw.length > 20) fail("Importa entre 1 y 20 recetas cada vez");
   const inputs = raw.map((recipe) => ({
     input: P.sanitizeRecipeInput(recipe),
+    present: Array.isArray(recipe?.present) ? recipe.present.map(String) : null,
     replaceId: typeof recipe?.replace_id === "string" && recipe.replace_id ? recipe.replace_id : null,
   }));
   const replaceIds = [...new Set(inputs.map(({ replaceId }) => replaceId).filter(Boolean))];
@@ -1121,9 +1220,11 @@ router.post("/home/:home_id/recipes/import", expensiveUserRateLimiter, handle(as
   const result = await prisma.$transaction(async (tx) => {
     const created = [];
     const replaced = [];
-    for (const { input, replaceId } of inputs) {
+    for (const { input: rawInput, present, replaceId } of inputs) {
+      let input = rawInput;
       if (replaceId) {
-        const current = await tx.recipe.findUnique({ where: { id: replaceId }, select: { ingredients: { select: { name: true, item_id: true } } } });
+        const current = await tx.recipe.findUnique({ where: { id: replaceId }, select: recipeFullSelect });
+        input = P.keepMissingSections(input, current, present).input;
         input.ingredients = P.keepIngredientLinks(input.ingredients, current.ingredients, items);
         const { recipe } = await applyRecipeUpdateTx(tx, replaceId, input, {
           userId: req.user?.id, summary: "Importada encima", keepFavorite: true, keepSource: true,

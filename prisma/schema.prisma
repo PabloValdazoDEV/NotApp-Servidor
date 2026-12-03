@@ -144,6 +144,8 @@ model Home {
   recipes                     Recipe[]
   plannedDishes               PlannedDish[]
   menu_v2_ready_at            DateTime?
+  // Preferencias del hogar para que una IA proponga el menú («sin picante», …).
+  menu_preferences            String?
   lists                       List[]
   items                       Item[]
   createdAt                   DateTime          @default(now())

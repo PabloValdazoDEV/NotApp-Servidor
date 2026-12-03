@@ -170,6 +170,9 @@ const serializeDish = (dish) => {
       ? { id: recipe.id || null, name: recipe.name, servings: recipe.servings, prep_minutes: recipe.prep_minutes ?? null }
       : null,
     recipe_from_snapshot: !dish.recipe && Boolean(dish.recipe_snapshot),
+    // El plato se cocinó con una versión de la receta anterior a la actual.
+    cooked_with_old_version: Boolean(dish.recipe && dish.recipe_snapshot),
+    recipe_version: dish.recipe_snapshot?.version ?? null,
     guests: dish.guests,
     extra_servings: dish.extra_servings,
     leftover_of: dish.leftoverOf
@@ -182,7 +185,8 @@ const serializeDish = (dish) => {
   };
 };
 
-const recipeSnapshot = (recipe) => ({
+// version: número de versión del historial que corresponde a esta copia (si se conoce).
+const recipeSnapshot = (recipe, version = null) => ({
   id: recipe.id,
   name: recipe.name,
   servings: recipe.servings,
@@ -197,6 +201,7 @@ const recipeSnapshot = (recipe) => ({
     pantry: ingredient.pantry,
     item_id: ingredient.item_id,
   })),
+  version,
   snapshot_at: new Date().toISOString(),
 });
 

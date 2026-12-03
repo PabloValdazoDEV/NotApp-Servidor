@@ -1,4 +1,4 @@
--- Recetas: utensilios, variantes e historial de versiones.
+-- Recetas: utensilios, variantes, historial de versiones y preferencias para la IA.
 -- Actualización NO destructiva: solo añade columnas opcionales y una tabla nueva.
 -- No borra ni modifica datos. Se puede ejecutar más de una vez.
 -- Requiere haber aplicado antes 20261126_menus_recetas.sql (npm run db:menus).
@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS "RecipeVersion" (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "RecipeVersion_recipe_id_number_key" ON "RecipeVersion"("recipe_id", "number");
 
+-- Preferencias del hogar para pedir el menú a una IA.
+ALTER TABLE "Home" ADD COLUMN IF NOT EXISTS "menu_preferences" TEXT;
+
 COMMIT;
 
 -- Para deshacer (borra utensilios, variantes e historial guardados):
@@ -38,4 +41,5 @@ COMMIT;
 -- ALTER TABLE "Recipe" DROP CONSTRAINT IF EXISTS "Recipe_variant_of_id_fkey";
 -- DROP INDEX IF EXISTS "Recipe_variant_of_id_idx";
 -- ALTER TABLE "Recipe" DROP COLUMN IF EXISTS "variant_label", DROP COLUMN IF EXISTS "variant_of_id", DROP COLUMN IF EXISTS "utensils";
+-- ALTER TABLE "Home" DROP COLUMN IF EXISTS "menu_preferences";
 -- COMMIT;

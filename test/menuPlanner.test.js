@@ -297,8 +297,8 @@ describe("versiones de recetas", () => {
       ...base, servings: 6, steps: ["Dorar", "Cocer"], utensils: ["Sartén", "Olla"],
       ingredients: [{ name: "pollo", quantity: 800, unit: "G" }, { name: "Ñoquis", quantity: 500, unit: "G" }],
     });
-    assert.deepEqual(diff.lines, ["Raciones: 4 → 6", "pollo: 600 g → 800 g", "+ Ñoquis (500 g)", "− Patatas", "Pasos: 1 → 2", "Utensilios: + Olla"]);
-    assert.ok(diff.summary.endsWith("y 3 cambios más"));
+    assert.deepEqual(diff.lines, ["Raciones: 4 → 6", "Ingrediente: «Pollo» → «pollo»", "pollo: 600 g → 800 g", "+ Ñoquis (500 g)", "− Patatas", "Pasos: 1 → 2", "Utensilios: + Olla"]);
+    assert.ok(diff.summary.endsWith("y 4 cambios más"));
   });
 
   it("sin cambios", () => {
@@ -313,5 +313,48 @@ describe("versiones de recetas", () => {
       [{ id: "c1", name: "Cebollas" }],
     );
     assert.deepEqual(linked.map((ingredient) => ingredient.item_id), ["p1", "c1", null]);
+  });
+});
+
+describe("versiones: cambios que antes no se detectaban", () => {
+  const { diffRecipes, keepIngredientLinks } = require("../utils/menuPlanner");
+  const base = {
+    name: "Arroz", servings: 4, steps: ["Cocer"], tags: ["Táper"], utensils: ["Olla"],
+    ingredients: [{ name: "Arroz", quantity: 300, unit: "G", pantry: false }, { name: "Sal", quantity: null, unit: "AL_GUSTO", pantry: true }],
+  };
+  const changed = (after) => diffRecipes(base, after).changed;
+
+  it("detecta despensa, orden, mayúsculas, cantidades parecidas y etiquetas", () => {
+    assert.equal(changed({ ...base, ingredients: [base.ingredients[0], { ...base.ingredients[1], pantry: false }] }), true);
+    assert.equal(changed({ ...base, ingredients: [base.ingredients[1], base.ingredients[0]] }), true);
+    assert.equal(changed({ ...base, ingredients: [{ ...base.ingredients[0], name: "arroz" }, base.ingredients[1]] }), true);
+    assert.equal(changed({ ...base, ingredients: [{ ...base.ingredients[0], quantity: 302 }, base.ingredients[1]] }), true);
+    assert.equal(changed({ ...base, tags: ["táper"] }), true);
+    assert.equal(changed({ ...base, ingredients: [{ ...base.ingredients[0], item_id: "p1" }, base.ingredients[1]] }), true);
+    assert.equal(changed({ ...base }), false);
+  });
+
+  it("describe el cambio de despensa y el reordenado", () => {
+    assert.ok(diffRecipes(base, { ...base, ingredients: [base.ingredients[0], { ...base.ingredients[1], pantry: false }] }).lines.includes("Sal: ya no es de despensa"));
+    assert.deepEqual(diffRecipes(base, { ...base, ingredients: [base.ingredients[1], base.ingredients[0]] }).lines, ["Ingredientes reordenados"]);
+  });
+
+  it("con ingredientes repetidos compara todos", () => {
+    const twice = { ...base, ingredients: [{ name: "Agua", quantity: 1, unit: "L" }, { name: "Agua", quantity: 2, unit: "L" }] };
+    assert.equal(diffRecipes(twice, { ...twice, ingredients: [{ name: "Agua", quantity: 1, unit: "L" }, { name: "Agua", quantity: 3, unit: "L" }] }).changed, true);
+  });
+
+  it("al reemplazar conserva la marca de despensa del usuario", () => {
+    const kept = keepIngredientLinks([{ name: "Arroz", pantry: false }, { name: "Pimienta", pantry: true }], [{ name: "Arroz", pantry: true, item_id: "a1" }]);
+    assert.deepEqual(kept.map((ingredient) => [ingredient.pantry, ingredient.item_id]), [[true, "a1"], [true, null]]);
+  });
+});
+
+describe("pasos de varias líneas", () => {
+  it("una línea con sangría continúa el paso, aunque parezca una cabecera", () => {
+    const [recipe] = parseRecipeText("RECETA: Pan\nRACIONES: 4\nINGREDIENTES:\n- Harina | 500 | g\nPASOS:\n1. Amasa 10 minutos.\n   Raciones: deja reposar 1 hora.\n2. Hornea.");
+    assert.deepEqual(recipe.steps, ["Amasa 10 minutos.\nRaciones: deja reposar 1 hora.", "Hornea."]);
+    assert.equal(recipe.servings, 4);
+    assert.deepEqual(recipe.errors, []);
   });
 });
